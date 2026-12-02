@@ -42,6 +42,8 @@ jobs:
         run: |
           cd sm8650
           git apply ../patches/0001-cpufreq-efficient-freq-up-delay.patch
+          # 阻止 scripts/setlocalversion 给修改后的工作区追加 '+' 号，保证 vermagic 与 system_dlkm 100% 一致
+          touch .scmversion
 
       - name: Download ZyCromerZ Clang toolchain
         run: |
@@ -88,7 +90,12 @@ jobs:
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
 
           ls -lh out/arch/arm64/boot/Image
-          cat out/include/config/kernel.release
+          KREL=$(cat out/include/config/kernel.release)
+          echo "Built kernel.release: $KREL"
+          if echo "$KREL" | grep -q '+'; then
+            echo "ERROR: kernel.release contains '+' suffix, which breaks system_dlkm vermagic!"
+            exit 1
+          fi
 
       - name: Prepare build artifacts
         run: |
