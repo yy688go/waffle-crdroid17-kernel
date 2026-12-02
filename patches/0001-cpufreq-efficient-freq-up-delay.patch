@@ -1,0 +1,273 @@
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 0579b7e..96f05ef 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -22,10 +22,12 @@
+ #include <linux/device.h>
+ #include <linux/init.h>
+ #include <linux/kernel_stat.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/pm_qos.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/suspend.h>
+ #include <linux/syscore_ops.h>
+ #include <linux/tick.h>
+@@ -561,9 +563,112 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
+  * Return: Lowest driver-supported frequency greater than or equal to the
+  * given target_freq, subject to policy (min/max) and driver limitations.
+  */
++#define MAX_EFF_STEPS 16
++
++struct cpufreq_eff_state {
++	unsigned int efficient_freq[MAX_EFF_STEPS];
++	int nefficient_freq;
++	unsigned int up_delay[MAX_EFF_STEPS];
++	int nup_delay;
++	u64 first_hp_request_time;
++	int current_step;
++};
++
++static DEFINE_RAW_SPINLOCK(cpufreq_eff_lock);
++static struct cpufreq_eff_state cpufreq_eff_states[NR_CPUS];
++
++static inline struct cpufreq_eff_state *
++cpufreq_get_eff_state(struct cpufreq_policy *policy)
++{
++	unsigned int cpu = cpumask_first(policy->related_cpus);
++
++	if (cpu >= NR_CPUS)
++		return NULL;
++	return &cpufreq_eff_states[cpu];
++}
++
++static int cpufreq_match_nearest_eff_step(unsigned int freq, int max_steps,
++					  const unsigned int *freq_table)
++{
++	int i;
++
++	for (i = 0; i < max_steps; i++) {
++		if (freq_table[i] >= freq)
++			return i;
++	}
++
++	return max_steps - 1;
++}
++
++static unsigned int cpufreq_apply_efficient_freq(struct cpufreq_policy *policy,
++						 unsigned int freq)
++{
++	struct cpufreq_eff_state *st;
++	unsigned long flags;
++	unsigned int eff_freq;
++	u64 now, delay_ns;
++	int max_steps, step;
++
++	if (unlikely(!policy))
++		return freq;
++
++	st = cpufreq_get_eff_state(policy);
++	if (unlikely(!st))
++		return freq;
++
++	raw_spin_lock_irqsave(&cpufreq_eff_lock, flags);
++
++	max_steps = min(st->nefficient_freq, st->nup_delay);
++	if (max_steps <= 0) {
++		st->first_hp_request_time = 0;
++		st->current_step = 0;
++		goto out;
++	}
++
++	step = st->current_step;
++	if (step >= max_steps)
++		step = max_steps - 1;
++
++	eff_freq = st->efficient_freq[step];
++	delay_ns = (u64)st->up_delay[step] * NSEC_PER_MSEC;
++
++	if (!eff_freq || !delay_ns) {
++		st->first_hp_request_time = 0;
++		goto out;
++	}
++
++	now = ktime_get_ns();
++
++	if (freq <= eff_freq) {
++		st->current_step = cpufreq_match_nearest_eff_step(
++			freq, max_steps, st->efficient_freq);
++		st->first_hp_request_time = 0;
++	} else if (!st->first_hp_request_time) {
++		freq = eff_freq;
++		st->first_hp_request_time = now;
++	} else if (now < st->first_hp_request_time + delay_ns) {
++		freq = eff_freq;
++	} else if (step + 1 < max_steps) {
++		step++;
++		st->current_step = step;
++		eff_freq = st->efficient_freq[step];
++		if (freq > eff_freq && eff_freq > 0) {
++			freq = eff_freq;
++			st->first_hp_request_time = now;
++		} else {
++			st->first_hp_request_time = 0;
++		}
++	}
++
++out:
++	raw_spin_unlock_irqrestore(&cpufreq_eff_lock, flags);
++	return freq;
++}
++
+ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
+ 					 unsigned int target_freq)
+ {
++	target_freq = cpufreq_apply_efficient_freq(policy, target_freq);
+ 	return __resolve_freq(policy, target_freq, CPUFREQ_RELATION_LE);
+ }
+ EXPORT_SYMBOL_GPL(cpufreq_driver_resolve_freq);
+@@ -938,10 +1043,133 @@ cpufreq_freq_attr_ro(scaling_cur_freq);
+ cpufreq_freq_attr_ro(bios_limit);
+ cpufreq_freq_attr_ro(related_cpus);
+ cpufreq_freq_attr_ro(affected_cpus);
++static int cpufreq_parse_eff_array(const char *buf, unsigned int *out, int max_len)
++{
++	const char *cp = buf;
++	int n = 0;
++
++	while (n < max_len && *cp) {
++		unsigned int val;
++
++		while (*cp == ' ' || *cp == '\t')
++			cp++;
++		if (*cp == '\0' || *cp == '\n')
++			break;
++		if (sscanf(cp, "%u", &val) != 1)
++			return -EINVAL;
++		out[n++] = val;
++		cp = strpbrk(cp, " \t\n");
++		if (!cp)
++			break;
++	}
++
++	return n > 0 ? n : -EINVAL;
++}
++
++static ssize_t show_efficient_freq(struct cpufreq_policy *policy, char *buf)
++{
++	struct cpufreq_eff_state *st = cpufreq_get_eff_state(policy);
++	unsigned long flags;
++	ssize_t ret = 0;
++	int i;
++
++	if (!st)
++		return scnprintf(buf, PAGE_SIZE, "0\n");
++
++	raw_spin_lock_irqsave(&cpufreq_eff_lock, flags);
++	if (st->nefficient_freq <= 0) {
++		ret = scnprintf(buf, PAGE_SIZE, "0\n");
++	} else {
++		for (i = 0; i < st->nefficient_freq; i++)
++			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%u%s",
++					 st->efficient_freq[i],
++					 i + 1 < st->nefficient_freq ? " " : "\n");
++	}
++	raw_spin_unlock_irqrestore(&cpufreq_eff_lock, flags);
++
++	return ret;
++}
++
++static ssize_t store_efficient_freq(struct cpufreq_policy *policy,
++				    const char *buf, size_t count)
++{
++	struct cpufreq_eff_state *st = cpufreq_get_eff_state(policy);
++	unsigned int tmp[MAX_EFF_STEPS];
++	unsigned long flags;
++	int n;
++
++	if (!st)
++		return -EINVAL;
++
++	n = cpufreq_parse_eff_array(buf, tmp, MAX_EFF_STEPS);
++	if (n < 0)
++		return n;
++
++	raw_spin_lock_irqsave(&cpufreq_eff_lock, flags);
++	memcpy(st->efficient_freq, tmp, n * sizeof(unsigned int));
++	st->nefficient_freq = n;
++	st->current_step = 0;
++	st->first_hp_request_time = 0;
++	raw_spin_unlock_irqrestore(&cpufreq_eff_lock, flags);
++
++	return count;
++}
++
++static ssize_t show_up_delay(struct cpufreq_policy *policy, char *buf)
++{
++	struct cpufreq_eff_state *st = cpufreq_get_eff_state(policy);
++	unsigned long flags;
++	ssize_t ret = 0;
++	int i;
++
++	if (!st)
++		return scnprintf(buf, PAGE_SIZE, "0\n");
++
++	raw_spin_lock_irqsave(&cpufreq_eff_lock, flags);
++	if (st->nup_delay <= 0) {
++		ret = scnprintf(buf, PAGE_SIZE, "0\n");
++	} else {
++		for (i = 0; i < st->nup_delay; i++)
++			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "%u%s",
++					 st->up_delay[i],
++					 i + 1 < st->nup_delay ? " " : "\n");
++	}
++	raw_spin_unlock_irqrestore(&cpufreq_eff_lock, flags);
++
++	return ret;
++}
++
++static ssize_t store_up_delay(struct cpufreq_policy *policy,
++			      const char *buf, size_t count)
++{
++	struct cpufreq_eff_state *st = cpufreq_get_eff_state(policy);
++	unsigned int tmp[MAX_EFF_STEPS];
++	unsigned long flags;
++	int n;
++
++	if (!st)
++		return -EINVAL;
++
++	n = cpufreq_parse_eff_array(buf, tmp, MAX_EFF_STEPS);
++	if (n < 0)
++		return n;
++
++	raw_spin_lock_irqsave(&cpufreq_eff_lock, flags);
++	memcpy(st->up_delay, tmp, n * sizeof(unsigned int));
++	st->nup_delay = n;
++	st->current_step = 0;
++	st->first_hp_request_time = 0;
++	raw_spin_unlock_irqrestore(&cpufreq_eff_lock, flags);
++
++	return count;
++}
++
+ cpufreq_freq_attr_rw(scaling_min_freq);
+ cpufreq_freq_attr_rw(scaling_max_freq);
+ cpufreq_freq_attr_rw(scaling_governor);
+ cpufreq_freq_attr_rw(scaling_setspeed);
++cpufreq_freq_attr_rw(efficient_freq);
++cpufreq_freq_attr_rw(up_delay);
+ 
+ static struct attribute *cpufreq_attrs[] = {
+ 	&cpuinfo_min_freq.attr,
+@@ -955,6 +1183,8 @@ static struct attribute *cpufreq_attrs[] = {
+ 	&scaling_driver.attr,
+ 	&scaling_available_governors.attr,
+ 	&scaling_setspeed.attr,
++	&efficient_freq.attr,
++	&up_delay.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(cpufreq);
