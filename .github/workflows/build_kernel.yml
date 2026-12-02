@@ -30,14 +30,17 @@ jobs:
             libssl-dev libelf-dev python3 unzip zip cpio \
             libncurses5-dev xz-utils
 
-      - name: Clone crDroid sm8650 GKI 6.1 kernel source
+      - name: Clone crDroid sm8650 GKI 6.1 kernel and modules source
         run: |
-          git clone --depth=1 -b "${{ inputs.kernel_branch || '17.0' }}" \
-            https://github.com/crdroidandroid/android_kernel_oneplus_sm8650.git kernel
+          BRANCH="${{ inputs.kernel_branch || '17.0' }}"
+          git clone --depth=1 -b "$BRANCH" \
+            https://github.com/crdroidandroid/android_kernel_oneplus_sm8650.git sm8650
+          git clone --depth=1 -b "$BRANCH" \
+            https://github.com/crdroidandroid/android_kernel_oneplus_sm8650-modules.git sm8650-modules
 
       - name: Apply cpufreq efficient_freq + up_delay patch (KMI-safe)
         run: |
-          cd kernel
+          cd sm8650
           git apply ../patches/0001-cpufreq-efficient-freq-up-delay.patch
 
       - name: Download ZyCromerZ Clang toolchain
@@ -57,7 +60,7 @@ jobs:
         run: |
           export PATH="$PWD/clang/bin:$PATH"
           MAKE_ARGS=(
-            -C kernel
+            -C sm8650
             O=../out
             ARCH=arm64
             LLVM=1
@@ -74,7 +77,7 @@ jobs:
           make "${MAKE_ARGS[@]}" gki_defconfig
 
           # 锁定 vermagic 与当前 crDroid ROM 的原厂模块 100% 匹配，并保持 LTO_NONE 一致
-          ./kernel/scripts/config --file out/.config \
+          ./sm8650/scripts/config --file out/.config \
             --disable LOCALVERSION_AUTO \
             --set-str LOCALVERSION "${{ inputs.localversion || '-g4091cd2fbe73' }}" \
             --disable LTO_CLANG_FULL \
