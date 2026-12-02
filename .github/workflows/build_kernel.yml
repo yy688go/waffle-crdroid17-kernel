@@ -55,19 +55,32 @@ jobs:
           rm -f clang.tar.gz
           ./clang/bin/clang --version
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-waffle-${{ inputs.kernel_branch || '17.0' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-waffle-${{ inputs.kernel_branch || '17.0' }}-
+
       - name: Configure and build GKI 6.1 kernel Image
         env:
           KBUILD_BUILD_USER: build-user
           KBUILD_BUILD_HOST: build-host
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: 1
+          CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
         run: |
           export PATH="$PWD/clang/bin:$PATH"
+          ccache -z
           MAKE_ARGS=(
             -C sm8650
             O=../out
             ARCH=arm64
             LLVM=1
             LLVM_IAS=1
-            CC=clang
+            CC="ccache clang"
             LD=ld.lld
             AR=llvm-ar
             NM=llvm-nm
@@ -88,6 +101,8 @@ jobs:
 
           make "${MAKE_ARGS[@]}" olddefconfig
           make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+          ccache -s
 
           ls -lh out/arch/arm64/boot/Image
           KREL=$(cat out/include/config/kernel.release)
