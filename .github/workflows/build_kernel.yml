@@ -89,7 +89,10 @@ jobs:
             STRIP=llvm-strip
           )
 
-          make "${MAKE_ARGS[@]}" gki_defconfig
+          make "${MAKE_ARGS[@]}" \
+            gki_defconfig \
+            vendor/pineapple_GKI.config \
+            vendor/oplus/pineapple_GKI.config
 
           # 锁定 vermagic 与当前 crDroid ROM 的原厂模块 100% 匹配，并保持 LTO_NONE 一致
           ./sm8650/scripts/config --file out/.config \
